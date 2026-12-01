@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { Eye, MoreHorizontal, Pencil, Plus, Trash2, UserPlus, Users } from "lucide-react"
 import { PageHeader } from "../components/blocks"
 import {
@@ -6,6 +6,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   EmptyState,
   IconButton,
   Input,
@@ -13,51 +14,96 @@ import {
   MenuItem,
   Modal,
   Pagination,
+  PasswordInput,
   Select,
   SearchInput,
-  StatusDot,
   useToast,
 } from "../components/ui"
-import { INITIAL_EMPLOYEES, PROFILE_OPTIONS, type Employee, type Status } from "../data"
+import {
+  createUser,
+  deleteUser,
+  displayName,
+  listProfileOptions,
+  listUsers,
+  updateUserAccess,
+  type ProfileOption,
+  type UserItem,
+} from "../services/users"
+import { apiErrorMessage } from "../services/profiles"
 
-const STATUS_META: Record<Status, { tone: "success" | "neutral" | "warning"; label: string }> = {
-  active: { tone: "success", label: "Ativo" },
-  inactive: { tone: "neutral", label: "Inativo" },
-  pending: { tone: "warning", label: "Pendente" },
-}
 const PAGE_SIZE = 6
-const emptyForm = { name: "", email: "", profile: "Analista", status: "active" as Status }
+const NO_PROFILE = "none"
+const MIN_PASSWORD = 8
 
-export function Employees({ canWrite }: { canWrite: boolean }) {
+type Form = { email: string; password: string; profileId: string; isAdm: boolean }
+const emptyForm: Form = { email: "", password: "", profileId: NO_PROFILE, isAdm: false }
+
+export function Employees({
+  canCreate,
+  canEdit,
+  canDelete,
+  currentUserId,
+  isAdmin,
+}: {
+  canCreate: boolean
+  canEdit: boolean
+  canDelete: boolean
+  currentUserId: string
+  isAdmin: boolean
+}) {
   const toast = useToast()
-  const [rows, setRows] = useState<Employee[]>(INITIAL_EMPLOYEES)
+  const [rows, setRows] = useState<UserItem[]>([])
+  const [profiles, setProfiles] = useState<ProfileOption[]>([])
+  const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState("")
   const [profileFilter, setProfileFilter] = useState("all")
-  const [statusFilter, setStatusFilter] = useState("all")
   const [page, setPage] = useState(1)
 
   const [formOpen, setFormOpen] = useState(false)
-  const [editing, setEditing] = useState<Employee | null>(null)
-  const [form, setForm] = useState(emptyForm)
+  const [editing, setEditing] = useState<UserItem | null>(null)
+  const [form, setForm] = useState<Form>(emptyForm)
   const [saving, setSaving] = useState(false)
-  const [errors, setErrors] = useState<{ name?: string; email?: string }>({})
+  const [errors, setErrors] = useState<{ email?: string; password?: string }>({})
 
-  const [toDelete, setToDelete] = useState<Employee | null>(null)
-  const [viewing, setViewing] = useState<Employee | null>(null)
+  const [toDelete, setToDelete] = useState<UserItem | null>(null)
+  const [viewing, setViewing] = useState<UserItem | null>(null)
+
+  useEffect(() => {
+    Promise.all([listUsers(), listProfileOptions()])
+      .then(([u, p]) => {
+        setRows(u)
+        setProfiles(p)
+      })
+      .catch((err) => toast({ tone: "danger", title: "Erro ao carregar funcionários", desc: apiErrorMessage(err, "Tente novamente.") }))
+      .finally(() => setLoading(false))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const profileOptions = useMemo(
+    () => [
+      { value: NO_PROFILE, label: "Sem perfil (sem acesso)" },
+      ...profiles.map((p) => ({ value: p.id, label: p.active ? p.name : `${p.name} (inativo)` })),
+    ],
+    [profiles],
+  )
 
   const filtered = useMemo(() => {
+    const q = query.toLowerCase()
     return rows.filter((r) => {
-      const q = query.toLowerCase()
-      const matchQ = r.name.toLowerCase().includes(q) || r.email.toLowerCase().includes(q)
-      const matchP = profileFilter === "all" || r.profile === profileFilter
-      const matchS = statusFilter === "all" || r.status === statusFilter
-      return matchQ && matchP && matchS
+      const matchQ = r.email.toLowerCase().includes(q) || displayName(r.email).toLowerCase().includes(q)
+      const matchP =
+        profileFilter === "all" ||
+        (profileFilter === "admin" ? r.isAdm : profileFilter === NO_PROFILE ? !r.profile : r.profile?.id === profileFilter)
+      return matchQ && matchP
     })
-  }, [rows, query, profileFilter, statusFilter])
+  }, [rows, query, profileFilter])
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
   const current = Math.min(page, pageCount)
   const paged = filtered.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE)
+
+  /** Regras espelhadas do backend: ninguém mexe em si mesmo; só admin mexe em admin. */
+  const canTouch = (u: UserItem) => u.id !== currentUserId && (isAdmin || !u.isAdm)
 
   function openCreate() {
     setEditing(null)
@@ -65,43 +111,56 @@ export function Employees({ canWrite }: { canWrite: boolean }) {
     setErrors({})
     setFormOpen(true)
   }
-  function openEdit(e: Employee) {
-    setEditing(e)
-    setForm({ name: e.name, email: e.email, profile: e.profile, status: e.status })
+  function openEdit(u: UserItem) {
+    setEditing(u)
+    setForm({ email: u.email, password: "", profileId: u.profile?.id ?? NO_PROFILE, isAdm: u.isAdm })
     setErrors({})
     setFormOpen(true)
   }
 
-  function save() {
-    const errs: typeof errors = {}
-    if (form.name.trim().length < 3) errs.name = "Informe o nome completo."
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(form.email)) errs.email = "E-mail inválido."
-    setErrors(errs)
-    if (Object.keys(errs).length) return
-
+  async function save() {
+    const profileId = form.profileId === NO_PROFILE ? null : form.profileId
     setSaving(true)
-    setTimeout(() => {
-      setSaving(false)
+    try {
       if (editing) {
-        setRows((r) => r.map((x) => (x.id === editing.id ? { ...x, ...form } : x)))
-        toast({ tone: "success", title: "Funcionário atualizado", desc: form.name })
+        const access: { profileId: string | null; isAdm?: boolean } = { profileId }
+        if (isAdmin) access.isAdm = form.isAdm
+        const updated = await updateUserAccess(editing.id, access)
+        setRows((r) => r.map((x) => (x.id === editing.id ? updated : x)))
+        toast({ tone: "success", title: "Acesso atualizado", desc: updated.email })
       } else {
-        setRows((r) => [
-          { id: Date.now().toString(), ...form, createdAt: "24 ago 2026", lastAccess: "—" },
-          ...r,
-        ])
-        toast({ tone: "success", title: "Funcionário cadastrado", desc: `${form.name} foi adicionado.` })
+        const errs: typeof errors = {}
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(form.email)) errs.email = "E-mail inválido."
+        if (form.password.length < MIN_PASSWORD) errs.password = `A senha precisa ter ao menos ${MIN_PASSWORD} caracteres.`
+        setErrors(errs)
+        if (Object.keys(errs).length) return
+        const created = await createUser(form.email.trim(), form.password, profileId)
+        setRows((r) => [created, ...r])
+        toast({ tone: "success", title: "Funcionário cadastrado", desc: `${created.email} foi adicionado.` })
       }
       setFormOpen(false)
-    }, 900)
+    } catch (err: any) {
+      if (err?.status === 409) setErrors({ email: "Este e-mail já está cadastrado." })
+      else toast({ tone: "danger", title: "Não foi possível salvar", desc: apiErrorMessage(err, "Tente novamente.") })
+    } finally {
+      setSaving(false)
+    }
   }
 
-  function confirmDelete() {
+  async function confirmDelete() {
     if (!toDelete) return
-    setRows((r) => r.filter((x) => x.id !== toDelete.id))
-    toast({ tone: "danger", title: "Funcionário removido", desc: `${toDelete.name} perdeu o acesso.` })
-    setToDelete(null)
+    try {
+      await deleteUser(toDelete.id)
+      setRows((r) => r.filter((x) => x.id !== toDelete.id))
+      toast({ tone: "danger", title: "Funcionário removido", desc: `${toDelete.email} perdeu o acesso.` })
+    } catch (err) {
+      toast({ tone: "danger", title: "Não foi possível excluir", desc: apiErrorMessage(err, "Tente novamente.") })
+    } finally {
+      setToDelete(null)
+    }
   }
+
+  const accessLabel = (u: UserItem) => (u.isAdm ? "Administrador (total)" : u.profile?.name ?? "Sem perfil")
 
   return (
     <div className="anim-fade">
@@ -109,7 +168,7 @@ export function Employees({ canWrite }: { canWrite: boolean }) {
         title="Funcionários"
         description="Gerencie os usuários com acesso à plataforma."
         actions={
-          canWrite && (
+          canCreate && (
             <Button icon={<Plus size={16} />} onClick={openCreate}>
               Novo funcionário
             </Button>
@@ -124,58 +183,60 @@ export function Employees({ canWrite }: { canWrite: boolean }) {
             <Select
               value={profileFilter}
               onChange={(v) => { setProfileFilter(v); setPage(1) }}
-              options={[{ value: "all", label: "Todos os perfis" }, ...PROFILE_OPTIONS]}
-              className="min-w-[170px]"
-            />
-            <Select
-              value={statusFilter}
-              onChange={(v) => { setStatusFilter(v); setPage(1) }}
               options={[
-                { value: "all", label: "Todos os status" },
-                { value: "active", label: "Ativo" },
-                { value: "inactive", label: "Inativo" },
-                { value: "pending", label: "Pendente" },
+                { value: "all", label: "Todos os perfis" },
+                { value: "admin", label: "Administradores" },
+                ...profileOptions,
               ]}
-              className="min-w-[150px]"
+              className="min-w-[200px]"
             />
           </div>
         </div>
 
-        {paged.length === 0 ? (
+        {loading ? (
+          <p className="py-10 text-center t-small text-[var(--color-text-muted)]">Carregando funcionários…</p>
+        ) : paged.length === 0 ? (
           <EmptyState
             icon={<Users size={22} />}
             title="Nenhum funcionário encontrado"
             description="Ajuste os filtros de busca ou cadastre um novo funcionário para começar."
-            action={canWrite && <Button icon={<UserPlus size={16} />} onClick={openCreate}>Novo funcionário</Button>}
+            action={canCreate && <Button icon={<UserPlus size={16} />} onClick={openCreate}>Novo funcionário</Button>}
           />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[860px] text-left">
+            <table className="w-full min-w-[640px] text-left">
               <thead>
                 <tr className="border-b border-[var(--color-border)]">
-                  {["Nome", "Perfil", "Status", "Cadastro", "Último acesso", ""].map((h) => (
+                  {["Nome", "Perfil", "Acesso", ""].map((h) => (
                     <th key={h} className="px-5 py-3 t-label">{h}</th>
                   ))}
                 </tr>
               </thead>
               <tbody>
-                {paged.map((e) => (
-                  <tr key={e.id} className="group border-b border-[var(--color-border)] transition-colors last:border-0 hover:bg-[var(--color-surface-hover)]">
+                {paged.map((u) => (
+                  <tr key={u.id} className="group border-b border-[var(--color-border)] transition-colors last:border-0 hover:bg-[var(--color-surface-hover)]">
                     <td className="px-5 py-3.5">
                       <div className="flex items-center gap-3">
-                        <Avatar name={e.name} size={34} />
+                        <Avatar name={displayName(u.email)} size={34} />
                         <div className="min-w-0">
-                          <p className="text-[0.875rem] font-medium text-[var(--color-text)]">{e.name}</p>
-                          <p className="truncate text-[0.75rem] text-[var(--color-text-muted)]">{e.email}</p>
+                          <p className="text-[0.875rem] font-medium text-[var(--color-text)]">
+                            {displayName(u.email)}
+                            {u.id === currentUserId && <span className="ml-2 text-[0.75rem] text-[var(--color-text-muted)]">(você)</span>}
+                          </p>
+                          <p className="truncate text-[0.75rem] text-[var(--color-text-muted)]">{u.email}</p>
                         </div>
                       </div>
                     </td>
-                    <td className="px-5 py-3.5 text-[0.8125rem] text-[var(--color-text-secondary)]">{e.profile}</td>
+                    <td className="px-5 py-3.5 text-[0.8125rem] text-[var(--color-text-secondary)]">{u.profile?.name ?? "—"}</td>
                     <td className="px-5 py-3.5">
-                      <Badge tone={STATUS_META[e.status].tone}>{STATUS_META[e.status].label}</Badge>
+                      {u.isAdm ? (
+                        <Badge tone="brand">Administrador</Badge>
+                      ) : u.profile ? (
+                        <Badge tone="success">Perfil</Badge>
+                      ) : (
+                        <Badge tone="neutral">Sem acesso</Badge>
+                      )}
                     </td>
-                    <td className="px-5 py-3.5 text-[0.8125rem] text-[var(--color-text-secondary)] tnum">{e.createdAt}</td>
-                    <td className="px-5 py-3.5 text-[0.8125rem] text-[var(--color-text-muted)]">{e.lastAccess}</td>
                     <td className="px-5 py-3.5 text-right">
                       <Menu
                         trigger={
@@ -186,18 +247,18 @@ export function Employees({ canWrite }: { canWrite: boolean }) {
                       >
                         {(close) => (
                           <>
-                            <MenuItem icon={<Eye size={15} />} onClick={() => { setViewing(e); close() }}>
+                            <MenuItem icon={<Eye size={15} />} onClick={() => { setViewing(u); close() }}>
                               Visualizar
                             </MenuItem>
-                            {canWrite && (
-                              <MenuItem icon={<Pencil size={15} />} onClick={() => { openEdit(e); close() }}>
-                                Editar
+                            {canEdit && canTouch(u) && (
+                              <MenuItem icon={<Pencil size={15} />} onClick={() => { openEdit(u); close() }}>
+                                Editar acesso
                               </MenuItem>
                             )}
-                            {canWrite && (
+                            {canDelete && canTouch(u) && (
                               <>
                                 <div className="my-1 h-px bg-[var(--color-border)]" />
-                                <MenuItem icon={<Trash2 size={15} />} danger onClick={() => { setToDelete(e); close() }}>
+                                <MenuItem icon={<Trash2 size={15} />} danger onClick={() => { setToDelete(u); close() }}>
                                   Excluir
                                 </MenuItem>
                               </>
@@ -213,7 +274,7 @@ export function Employees({ canWrite }: { canWrite: boolean }) {
           </div>
         )}
 
-        {paged.length > 0 && (
+        {!loading && paged.length > 0 && (
           <div className="flex flex-col items-center justify-between gap-3 border-t border-[var(--color-border)] px-5 py-3.5 sm:flex-row">
             <p className="text-[0.75rem] text-[var(--color-text-muted)] tnum">
               {filtered.length} funcionário{filtered.length !== 1 ? "s" : ""} · página {current} de {pageCount}
@@ -227,8 +288,8 @@ export function Employees({ canWrite }: { canWrite: boolean }) {
       <Modal
         open={formOpen}
         onClose={() => setFormOpen(false)}
-        title={editing ? "Editar funcionário" : "Novo funcionário"}
-        description={editing ? "Atualize os dados de acesso do funcionário." : "Cadastre um novo usuário com acesso à plataforma."}
+        title={editing ? "Editar acesso" : "Novo funcionário"}
+        description={editing ? "Altere o perfil de acesso do funcionário." : "Cadastre um novo usuário com acesso à plataforma."}
         footer={
           <>
             <Button variant="secondary" onClick={() => setFormOpen(false)}>Cancelar</Button>
@@ -238,33 +299,31 @@ export function Employees({ canWrite }: { canWrite: boolean }) {
       >
         <div className="flex flex-col gap-4">
           <Input
-            label="Nome completo"
-            value={form.name}
-            onChange={(e) => setForm({ ...form, name: e.target.value })}
-            error={errors.name}
-            placeholder="Ex.: Camila Andrade"
-          />
-          <Input
             label="E-mail"
             type="email"
             value={form.email}
+            disabled={!!editing}
             onChange={(e) => setForm({ ...form, email: e.target.value })}
             error={errors.email}
             placeholder="nome@assetsirius.com.br"
           />
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <Select label="Perfil" value={form.profile} onChange={(v) => setForm({ ...form, profile: v })} options={PROFILE_OPTIONS} />
-            <Select
-              label="Status"
-              value={form.status}
-              onChange={(v) => setForm({ ...form, status: v as Status })}
-              options={[
-                { value: "active", label: "Ativo" },
-                { value: "inactive", label: "Inativo" },
-                { value: "pending", label: "Pendente" },
-              ]}
+          {!editing && (
+            <PasswordInput
+              label="Senha inicial"
+              value={form.password}
+              onChange={(e) => setForm({ ...form, password: e.target.value })}
+              error={errors.password}
+              placeholder={`Mínimo de ${MIN_PASSWORD} caracteres`}
             />
-          </div>
+          )}
+          <Select label="Perfil" value={form.profileId} onChange={(v) => setForm({ ...form, profileId: v })} options={profileOptions} />
+          {editing && isAdmin && (
+            <Checkbox
+              checked={form.isAdm}
+              onChange={(v) => setForm({ ...form, isAdm: v })}
+              label="Administrador (acesso total, ignora o perfil)"
+            />
+          )}
         </div>
       </Modal>
 
@@ -273,18 +332,16 @@ export function Employees({ canWrite }: { canWrite: boolean }) {
         {viewing && (
           <div className="flex flex-col gap-5">
             <div className="flex items-center gap-3.5">
-              <Avatar name={viewing.name} size={52} />
+              <Avatar name={displayName(viewing.email)} size={52} />
               <div>
-                <p className="t-h3">{viewing.name}</p>
+                <p className="t-h3">{displayName(viewing.email)}</p>
                 <p className="t-small text-[var(--color-text-secondary)]">{viewing.email}</p>
               </div>
             </div>
             <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-border)]">
               {[
-                ["Perfil", viewing.profile],
-                ["Status", STATUS_META[viewing.status].label],
-                ["Cadastro", viewing.createdAt],
-                ["Último acesso", viewing.lastAccess],
+                ["Perfil", viewing.profile?.name ?? "—"],
+                ["Acesso", accessLabel(viewing)],
               ].map(([k, v]) => (
                 <div key={k} className="bg-[var(--color-surface)] px-4 py-3">
                   <p className="t-label">{k}</p>
@@ -292,7 +349,6 @@ export function Employees({ canWrite }: { canWrite: boolean }) {
                 </div>
               ))}
             </div>
-            <StatusDot tone={STATUS_META[viewing.status].tone === "warning" ? "warning" : STATUS_META[viewing.status].tone === "success" ? "success" : "neutral"} label={`Conta ${STATUS_META[viewing.status].label.toLowerCase()}`} />
           </div>
         )}
       </Modal>
@@ -302,7 +358,7 @@ export function Employees({ canWrite }: { canWrite: boolean }) {
         open={!!toDelete}
         onClose={() => setToDelete(null)}
         title="Excluir funcionário?"
-        description="Esta ação removerá o acesso deste funcionário à plataforma."
+        description="O usuário será removido e perderá o acesso imediatamente. Esta ação não pode ser desfeita."
         size="sm"
         footer={
           <>
@@ -313,9 +369,9 @@ export function Employees({ canWrite }: { canWrite: boolean }) {
       >
         {toDelete && (
           <div className="flex items-center gap-3 rounded-[var(--radius)] border border-[var(--color-border)] bg-[var(--color-bg-elevated)] px-4 py-3">
-            <Avatar name={toDelete.name} size={38} />
+            <Avatar name={displayName(toDelete.email)} size={38} />
             <div>
-              <p className="text-[0.875rem] font-medium text-[var(--color-text)]">{toDelete.name}</p>
+              <p className="text-[0.875rem] font-medium text-[var(--color-text)]">{displayName(toDelete.email)}</p>
               <p className="text-[0.75rem] text-[var(--color-text-muted)]">{toDelete.email}</p>
             </div>
           </div>

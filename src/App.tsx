@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { AppShell, type CurrentUser, type Route } from "./components/AppShell"
 import { InstanceBadge } from "./components/InstanceBadge"
 import { ToastProvider } from "./components/ui"
@@ -9,51 +9,78 @@ import { Employees } from "./pages/Employees"
 import { Profiles } from "./pages/Profiles"
 import { NoAccess } from "./pages/NoAccess"
 import { Settings } from "./pages/Settings"
-import type { ModuleKey } from "./data"
+import { MODULES, type ModuleKey, type Permission } from "./data"
+import { clearAuth, fetchMe, hasStoredToken, type AuthUser } from "./services/auth"
+import { setUnauthorizedHandler } from "./lib/api"
 
 type Session = {
   user: CurrentUser
-  allowed: Route[]
-  canManage: boolean
+  authUser: AuthUser
+  allowed: ModuleKey[]
 }
 
-/** Resolve a demo session from the login e-mail. */
-function resolveSession(email: string): Session {
-  const isAnalyst = email.toLowerCase().includes("analista")
-  if (isAnalyst) {
-    return {
-      user: { name: "Ricardo Monteiro", profile: "Analista", email },
-      allowed: ["dashboard1", "dashboard2"],
-      canManage: false,
-    }
-  }
+/** Monta a sessão a partir das permissões devolvidas pelo backend. */
+function buildSession(u: AuthUser): Session {
+  const allowed = MODULES.map((m) => m.key).filter((k) => u.isAdm || u.permissions[k]?.view === true)
+  const name = u.email.split("@")[0].replace(/[._-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
   return {
-    user: { name: "Camila Andrade", profile: "Administrador", email },
-    allowed: ["dashboard1", "dashboard2", "employees", "profiles"],
-    canManage: true,
+    user: { name, email: u.email, profile: u.isAdm ? "Administrador" : u.profile?.name ?? "Sem perfil" },
+    authUser: u,
+    allowed,
   }
 }
 
 export default function App() {
   const [session, setSession] = useState<Session | null>(null)
   const [route, setRoute] = useState<Route>("dashboard1")
+  // Se há token salvo, tenta restaurar a sessão antes de mostrar o login
+  const [restoring, setRestoring] = useState(hasStoredToken)
+
+  const startSession = useCallback((u: AuthUser) => {
+    const s = buildSession(u)
+    setSession(s)
+    setRoute(s.allowed[0] ?? "settings")
+  }, [])
+
+  const logout = useCallback(() => {
+    clearAuth()
+    setSession(null)
+  }, [])
+
+  // Token expirado/revogado em qualquer chamada -> volta para o login
+  useEffect(() => {
+    setUnauthorizedHandler(logout)
+    return () => setUnauthorizedHandler(null)
+  }, [logout])
+
+  useEffect(() => {
+    if (!restoring) return
+    fetchMe()
+      .then(startSession)
+      .catch(() => clearAuth())
+      .finally(() => setRestoring(false))
+  }, [restoring, startSession])
+
+  const can = useCallback(
+    (mod: ModuleKey, perm: Permission) =>
+      !!session && (session.authUser.isAdm || session.authUser.permissions[mod]?.[perm] === true),
+    [session],
+  )
 
   const authorized = useMemo(
     () => (session ? route === "settings" || session.allowed.includes(route as ModuleKey) : false),
     [session, route],
   )
 
+  if (restoring) {
+    return <div className="flex min-h-full items-center justify-center bg-[var(--color-bg)]" aria-busy="true" />
+  }
+
   if (!session) {
     return (
       <ToastProvider>
         <InstanceBadge />
-        <Login
-          onSuccess={(email) => {
-            const s = resolveSession(email)
-            setSession(s)
-            setRoute(s.allowed[0])
-          }}
-        />
+        <Login onSuccess={startSession} />
       </ToastProvider>
     )
   }
@@ -61,6 +88,9 @@ export default function App() {
   function navigate(r: Route) {
     setRoute(r)
   }
+
+  const canManage = can("employees", "edit") || can("profiles", "edit")
+  const home: Route = session.allowed[0] ?? "settings"
 
   return (
     <ToastProvider>
@@ -70,16 +100,16 @@ export default function App() {
         onNavigate={navigate}
         allowed={session.allowed}
         user={session.user}
-        onLogout={() => setSession(null)}
+        onLogout={logout}
         onOpenSettings={() => setRoute("settings")}
       >
         {!authorized ? (
-          <NoAccess onBack={() => setRoute(session.allowed[0])} />
+          <NoAccess onBack={() => setRoute(home)} />
         ) : route === "settings" ? (
           <Settings
             user={session.user}
-            canManage={session.canManage}
-            onLogout={() => setSession(null)}
+            canManage={canManage}
+            onLogout={logout}
             onNavigate={navigate}
           />
         ) : route === "dashboard1" ? (
@@ -87,9 +117,19 @@ export default function App() {
         ) : route === "dashboard2" ? (
           <Dashboard2 />
         ) : route === "employees" ? (
-          <Employees canWrite={session.canManage} />
+          <Employees
+            canCreate={can("employees", "create")}
+            canEdit={can("employees", "edit")}
+            canDelete={can("employees", "delete")}
+            currentUserId={session.authUser.id}
+            isAdmin={session.authUser.isAdm}
+          />
         ) : (
-          <Profiles canWrite={session.canManage} />
+          <Profiles
+            canCreate={can("profiles", "create")}
+            canEdit={can("profiles", "edit")}
+            canDelete={can("profiles", "delete")}
+          />
         )}
       </AppShell>
     </ToastProvider>

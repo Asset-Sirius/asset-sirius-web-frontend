@@ -2,11 +2,9 @@ import { useState } from "react"
 import { ArrowRight, Headset, Lock, Mail, ShieldCheck, WifiOff } from "lucide-react"
 import { SiriusMark } from "../components/Logo"
 import { Alert, Button, Input, PasswordInput } from "../components/ui"
-import { login } from "../services/auth"
-import Register from "./Register"
+import { login, type AuthUser } from "../services/auth"
 
-export function Login({ onSuccess }: { onSuccess: (email: string) => void }) {
-  const [showRegister, setShowRegister] = useState(false)
+export function Login({ onSuccess }: { onSuccess: (user: AuthUser) => void }) {
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
   const [loading, setLoading] = useState(false)
@@ -30,8 +28,8 @@ export function Login({ onSuccess }: { onSuccess: (email: string) => void }) {
 
     setLoading(true)
     try {
-      await login(email, password)
-      onSuccess(email)
+      const res = await login(email, password)
+      onSuccess(res.user)
     } catch (err: any) {
       const status = err?.status ?? (err?.body && err.body.status) ?? null
       const msg = err?.message || (err?.body && err.body.message) || ''
@@ -56,9 +54,6 @@ export function Login({ onSuccess }: { onSuccess: (email: string) => void }) {
     }
   }
 
-  if (showRegister) {
-    return <Register onCancel={() => setShowRegister(false)} onSuccess={onSuccess} />
-  }
 
   return (
     <div className="relative flex min-h-full items-center justify-center overflow-hidden bg-[var(--color-bg)] px-5 py-12">
@@ -158,11 +153,6 @@ export function Login({ onSuccess }: { onSuccess: (email: string) => void }) {
             </p>
           </div>
 
-          <div className="mt-4 flex items-center justify-center">
-            <button type="button" className="text-[0.875rem] text-[var(--color-text-secondary)] hover:underline" onClick={() => setShowRegister(true)}>
-              Ainda não tem conta? Criar conta
-            </button>
-          </div>
         </div>
 
         <p className="mt-6 flex items-center justify-center gap-1.5 text-center text-[0.72rem] text-[var(--color-text-disabled)]">

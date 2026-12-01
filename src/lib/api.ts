@@ -16,6 +16,13 @@ export function setAuthToken(token: string | null) {
   authToken = token;
 }
 
+// Chamado quando uma requisição autenticada recebe 401 (token expirado/inválido).
+let onUnauthorized: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  onUnauthorized = handler;
+}
+
 function buildUrl(path: string) {
   if (!path) return API_BASE;
   if (path.startsWith('http://') || path.startsWith('https://')) return path;
@@ -61,6 +68,9 @@ async function request<T = any>(method: string, path: string, body?: unknown, he
       const error = new Error(res.statusText || 'Request error');
       (error as any).status = res.status;
       (error as any).body = errBody;
+      if (res.status === 401 && defaultHeaders['Authorization'] && onUnauthorized) {
+        onUnauthorized();
+      }
       throw error;
     }
 

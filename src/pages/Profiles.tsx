@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { Eye, MoreHorizontal, Pencil, Plus, ShieldCheck, Trash2, UserCog } from "lucide-react"
 import { PageHeader } from "../components/blocks"
 import {
@@ -16,7 +16,6 @@ import {
   useToast,
 } from "../components/ui"
 import {
-  INITIAL_PROFILES,
   MODULES,
   PERMISSION_LABELS,
   type ModuleKey,
@@ -24,6 +23,7 @@ import {
   type Profile,
   type Status,
 } from "../data"
+import { apiErrorMessage, createProfile, deleteProfile, listProfiles, updateProfile } from "../services/profiles"
 
 const STATUS_META: Record<Status, { tone: "success" | "neutral" | "warning"; label: string }> = {
   active: { tone: "success", label: "Ativo" },
@@ -35,9 +35,26 @@ function emptyPermissions(): Profile["permissions"] {
   return { dashboard1: {}, dashboard2: {}, employees: {}, profiles: {} }
 }
 
-export function Profiles({ canWrite }: { canWrite: boolean }) {
+export function Profiles({
+  canCreate,
+  canEdit,
+  canDelete,
+}: {
+  canCreate: boolean
+  canEdit: boolean
+  canDelete: boolean
+}) {
   const toast = useToast()
-  const [rows, setRows] = useState<Profile[]>(INITIAL_PROFILES)
+  const [rows, setRows] = useState<Profile[]>([])
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    listProfiles()
+      .then(setRows)
+      .catch((err) => toast({ tone: "danger", title: "Erro ao carregar perfis", desc: apiErrorMessage(err, "Tente novamente.") }))
+      .finally(() => setLoading(false))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const [editorOpen, setEditorOpen] = useState(false)
   const [editing, setEditing] = useState<Profile | null>(null)
   const [viewing, setViewing] = useState<Profile | null>(null)
@@ -77,35 +94,43 @@ export function Profiles({ canWrite }: { canWrite: boolean }) {
     return Object.values(p).reduce((acc, m) => acc + Object.values(m).filter(Boolean).length, 0)
   }
 
-  function save() {
+  async function save() {
     if (name.trim().length < 3) {
       setNameError("Informe um nome de perfil válido.")
       return
     }
     setSaving(true)
-    setTimeout(() => {
-      setSaving(false)
+    const payload = { name: name.trim(), description, status, permissions: perms }
+    try {
       if (editing) {
-        setRows((r) =>
-          r.map((x) => (x.id === editing.id ? { ...x, name, description, status, permissions: perms, updatedAt: "24 ago 2026" } : x)),
-        )
-        toast({ tone: "success", title: "Perfil atualizado", desc: name })
+        const updated = await updateProfile(editing.id, payload)
+        setRows((r) => r.map((x) => (x.id === editing.id ? updated : x)))
+        toast({ tone: "success", title: "Perfil atualizado", desc: updated.name })
       } else {
-        setRows((r) => [
-          { id: Date.now().toString(), name, description, status, users: 0, updatedAt: "24 ago 2026", permissions: perms },
-          ...r,
-        ])
-        toast({ tone: "success", title: "Perfil criado", desc: `${name} está disponível.` })
+        const created = await createProfile(payload)
+        setRows((r) => [created, ...r])
+        toast({ tone: "success", title: "Perfil criado", desc: `${created.name} está disponível.` })
       }
       setEditorOpen(false)
-    }, 900)
+    } catch (err: any) {
+      if (err?.status === 409) setNameError(apiErrorMessage(err, "Já existe um perfil com este nome."))
+      else toast({ tone: "danger", title: "Não foi possível salvar", desc: apiErrorMessage(err, "Tente novamente.") })
+    } finally {
+      setSaving(false)
+    }
   }
 
-  function confirmDelete() {
+  async function confirmDelete() {
     if (!toDelete) return
-    setRows((r) => r.filter((x) => x.id !== toDelete.id))
-    toast({ tone: "danger", title: "Perfil excluído", desc: toDelete.name })
-    setToDelete(null)
+    try {
+      await deleteProfile(toDelete.id)
+      setRows((r) => r.filter((x) => x.id !== toDelete.id))
+      toast({ tone: "danger", title: "Perfil excluído", desc: toDelete.name })
+    } catch (err: any) {
+      toast({ tone: "danger", title: "Não foi possível excluir", desc: apiErrorMessage(err, "Tente novamente.") })
+    } finally {
+      setToDelete(null)
+    }
   }
 
   return (
@@ -113,8 +138,14 @@ export function Profiles({ canWrite }: { canWrite: boolean }) {
       <PageHeader
         title="Perfis"
         description="Gerencie os níveis de acesso e permissões da plataforma."
-        actions={canWrite && <Button icon={<Plus size={16} />} onClick={openCreate}>Novo perfil</Button>}
+        actions={canCreate && <Button icon={<Plus size={16} />} onClick={openCreate}>Novo perfil</Button>}
       />
+
+      {(loading || rows.length === 0) && (
+        <p className="py-10 text-center t-small text-[var(--color-text-muted)]">
+          {loading ? "Carregando perfis…" : "Nenhum perfil cadastrado."}
+        </p>
+      )}
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
         {rows.map((p) => (
@@ -135,8 +166,8 @@ export function Profiles({ canWrite }: { canWrite: boolean }) {
                 {(close) => (
                   <>
                     <MenuItem icon={<Eye size={15} />} onClick={() => { setViewing(p); close() }}>Visualizar</MenuItem>
-                    {canWrite && <MenuItem icon={<Pencil size={15} />} onClick={() => { openEdit(p); close() }}>Editar</MenuItem>}
-                    {canWrite && (
+                    {canEdit && <MenuItem icon={<Pencil size={15} />} onClick={() => { openEdit(p); close() }}>Editar</MenuItem>}
+                    {canDelete && (
                       <>
                         <div className="my-1 h-px bg-[var(--color-border)]" />
                         <MenuItem icon={<Trash2 size={15} />} danger onClick={() => { setToDelete(p); close() }}>Excluir</MenuItem>
@@ -261,7 +292,7 @@ export function Profiles({ canWrite }: { canWrite: boolean }) {
         open={!!toDelete}
         onClose={() => setToDelete(null)}
         title="Excluir perfil?"
-        description="Usuários vinculados a este perfil ficarão sem nível de acesso definido."
+        description="Só é possível excluir perfis sem usuários vinculados. Esta ação não pode ser desfeita."
         size="sm"
         footer={
           <>
